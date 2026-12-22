@@ -1,157 +1,112 @@
-import asyncio, aiohttp, time, logging
+ import asyncio, aiohttp, os, json, time
 from datetime import datetime
 
-TELEGRAM_TOKEN = "8743577437:AAHPw7l-9ZPx58AH1G8Sg-5urxB5oMIOSgM"
-TELEGRAM_CHAT_ID = "544448098"
+TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GROWTH_MIN = 15
-CHECK_INTERVAL = 60
+COOLDOWN = 7200
+STATE = "alerted.json"
+BASE = "https://www.okx.com"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
-log = logging.getLogger(__name__)
-BASE_URL = "https://www.okx.com"
-
-async def get_futures_tickers(session):
-    url = f"{BASE_URL}/api/v5/market/tickers?instType=SWAP"
-    async with session.get(url) as r:
+async def get_tickers(s):
+    async with s.get(f"{BASE}/api/v5/market/tickers?instType=SWAP") as r:
         data = await r.json()
-    tickers = []
+    out = []
     for t in data.get("data", []):
-        inst_id = t.get("instId", "")
-        if not inst_id.endswith("USDT-SWAP"):
+        if not t.get("instId", "").endswith("USDT-SWAP"):
             continue
         try:
-            last = float(t["last"])
-            open24 = float(t["open24h"])
-            change_pct = ((last - open24) / open24) * 100
-            tickers.append({"instId": inst_id, "last": last, "change24h": change_pct})
-        except:
+            last = float(t["last"]); o = float(t["open24h"])
+            out.append({"id": t["instId"], "last": last, "chg": (last - o) / o * 100})
+        except Exception:
             continue
-    return tickers
+    return out
 
-async def get_candles(session, inst_id, bar="1H", limit=100):
-    url = f"{BASE_URL}/api/v5/market/candles"
-    params = {"instId": inst_id, "bar": bar, "limit": limit}
-    async with session.get(url, params=params) as r:
+async def get_candles(s, inst, bar):
+    async with s.get(f"{BASE}/api/v5/market/candles",
+                     params={"instId": inst, "bar": bar, "limit": 100}) as r:
         data = await r.json()
     closes, opens = [], []
     for c in reversed(data.get("data", [])):
         try:
-            opens.append(float(c[1]))
-            closes.append(float(c[4]))
-        except:
+            opens.append(float(c[1])); closes.append(float(c[4]))
+        except Exception:
             continue
     return closes, opens
 
-def calc_rsi(closes, period=14):
-    if len(closes) < period + 1:
+def rsi(closes, p):
+    if len(closes) < p + 1:
         return None
-    gains, losses = [], []
+    g, l = [], []
     for i in range(1, len(closes)):
-        diff = closes[i] - closes[i-1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    ag = sum(gains[:period]) / period
-    al = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        ag = (ag * (period-1) + gains[i]) / period
-        al = (al * (period-1) + losses[i]) / period
+        d = closes[i] - closes[i-1]
+        g.append(max(d, 0)); l.append(max(-d, 0))
+    ag = sum(g[:p]) / p; al = sum(l[:p]) / p
+    for i in range(p, len(g)):
+        ag = (ag * (p-1) + g[i]) / p
+        al = (al * (p-1) + l[i]) / p
     if al == 0:
         return 100.0
-    return round(100 - (100 / (1 + ag/al)), 2)
+    return round(100 - 100 / (1 + ag / al), 2)
 
-def rsi_slope(closes, period=14, lookback=3):
-    if len(closes) < period + lookback + 1:
+def slope(closes, p=6, back=3):
+    if len(closes) < p + back + 1:
         return None
-    rsi_values = []
-    for i in range(lookback + 1):
-        subset = closes[:len(closes)-i] if i > 0 else closes
-        rsi_values.append(calc_rsi(subset, period))
-    if None in rsi_values:
+    now = rsi(closes, p)
+    before = rsi(closes[:-back], p)
+    if now is None or before is None:
         return None
-    return rsi_values[0] - rsi_values[-1]
+    return now - before
 
-async def send_telegram(session, message):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+async def tg(s, text):
+    async with s.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                      json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}) as r:
+        await r.read()
+
+def load():
     try:
-        async with session.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}) as r:
-            pass
-    except Exception as e:
-        log.error(f"Telegram error: {e}")
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
-def format_alert(coin, change24h, price, rsi6_1h, rsi12_1h, rsi24_1h, rsi6_4h, rsi12_4h, rsi24_4h, slope):
-    symbol = coin.replace("-USDT-SWAP", "")
-    slope_str = f"↑{slope:.1f}" if slope and slope > 0 else f"↓{abs(slope):.1f}" if slope else "N/A"
-    return (
-        f"🔴 <b>ШОРТ СЕТАП — {symbol}</b>\n\n"
-        f"💰 Цена: <b>${price:,.4f}</b>\n"
-        f"📈 Рост за 24ч: <b>+{change24h:.1f}%</b>\n\n"
-        f"<b>1H:</b> RSI6: {rsi6_1h} | RSI12: {rsi12_1h} | RSI24: {rsi24_1h}\n"
-        f"<b>4H:</b> RSI6: {rsi6_4h} | RSI12: {rsi12_4h} | RSI24: {rsi24_4h}\n"
-        f"📊 Импульс: {slope_str}\n\n"
-        f"🎯 Цели: ${price*0.93:,.4f} → ${price*0.85:,.4f} → ${price*0.78:,.4f}\n"
-        f"🛑 Стоп: выше ${price*1.05:,.4f}\n\n"
-        f"⏰ {datetime.now().strftime('%H:%M:%S')}"
-    )
+async def main():
+    state = load()
+    now = time.time()
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        cands = [t for t in await get_tickers(s) if t["chg"] >= GROWTH_MIN]
+        print(f"Кандидатов: {len(cands)}")
+        for c in cands:
+            if now - state.get(c["id"], 0) < COOLDOWN:
+                continue
+            c1, o1 = await get_candles(s, c["id"], "1H")
+            c4, _ = await get_candles(s, c["id"], "4H")
+            r1 = [rsi(c1, p) for p in (6, 12, 24)]
+            r4 = [rsi(c4, p) for p in (6, 12, 24)]
+            sl = slope(c1)
+            rsi_ok = any(x and x >= th for arr in (r1, r4)
+                         for x, th in zip(arr, (80, 75, 70)))
+            green = bool(c1) and c1[-1] > o1[-1]
+            if rsi_ok and sl and sl > 0 and green:
+                p = c["last"]
+                sym = c["id"].replace("-USDT-SWAP", "")
+                msg = (
+                    f"🔴 <b>ШОРТ СЕТАП — {sym}</b>\n\n"
+                    f"💰 Цена: <b>${p:,.4f}</b>\n"
+                    f"📈 Рост за 24ч: <b>+{c['chg']:.1f}%</b>\n\n"
+                    f"<b>1H:</b> RSI6: {r1[0]} | RSI12: {r1[1]} | RSI24: {r1[2]}\n"
+                    f"<b>4H:</b> RSI6: {r4[0]} | RSI12: {r4[1]} | RSI24: {r4[2]}\n"
+                    f"📊 Импульс: ↑{sl:.1f}\n\n"
+                    f"🎯 Цели: ${p*0.93:,.4f} → ${p*0.85:,.4f} → ${p*0.78:,.4f}\n"
+                    f"🛑 Стоп: выше ${p*1.05:,.4f}\n\n"
+                    f"⏰ {datetime.utcnow().strftime('%H:%M')} UTC"
+                )
+                await tg(s, msg)
+                state[c["id"]] = now
+                print("Алерт:", c["id"])
+            await asyncio.sleep(0.1)
+    with open(STATE, "w") as f:
+        json.dump(state, f)
 
-alerted = {}
-
-async def run():
-    async with aiohttp.ClientSession() as session:
-        await send_telegram(session,
-            "🤖 <b>OKX Short Bot запущен!</b>\n"
-            "Параметры:\n"
-            "📈 Рост ≥15% за 24ч\n"
-            "📊 RSI6 ≥80 | RSI12 ≥75 | RSI24 ≥70\n"
-            "⚡ RSI растёт + свеча зелёная\n"
-            "⏱ Проверка каждую минуту"
-        )
-        while True:
-            try:
-                tickers = await get_futures_tickers(session)
-                candidates = [t for t in tickers if t["change24h"] >= GROWTH_MIN]
-                log.info(f"Кандидатов: {len(candidates)}")
-
-                for coin in candidates:
-                    inst_id = coin["instId"]
-                    if time.time() - alerted.get(inst_id, 0) < 7200:
-                        continue
-
-                    closes_1h, opens_1h = await get_candles(session, inst_id, "1H")
-                    await asyncio.sleep(0.1)
-                    closes_4h, opens_4h = await get_candles(session, inst_id, "4H")
-                    await asyncio.sleep(0.1)
-
-                    rsi6_1h = calc_rsi(closes_1h, 6)
-                    rsi12_1h = calc_rsi(closes_1h, 12)
-                    rsi24_1h = calc_rsi(closes_1h, 24)
-                    rsi6_4h = calc_rsi(closes_4h, 6)
-                    rsi12_4h = calc_rsi(closes_4h, 12)
-                    rsi24_4h = calc_rsi(closes_4h, 24)
-
-                    slope = rsi_slope(closes_1h, 6)
-
-                    rsi_ok = (
-                        (rsi6_1h and rsi6_1h >= 80) or
-                        (rsi12_1h and rsi12_1h >= 75) or
-                        (rsi24_1h and rsi24_1h >= 70) or
-                        (rsi6_4h and rsi6_4h >= 80) or
-                        (rsi12_4h and rsi12_4h >= 75) or
-                        (rsi24_4h and rsi24_4h >= 70)
-                    )
-
-                    momentum_ok = slope and slope > 0
-                    green_1h = len(closes_1h) > 0 and len(opens_1h) > 0 and closes_1h[-1] > opens_1h[-1]
-
-                    if rsi_ok and momentum_ok and green_1h:
-                        msg = format_alert(inst_id, coin["change24h"], coin["last"],
-                                         rsi6_1h, rsi12_1h, rsi24_1h,
-                                         rsi6_4h, rsi12_4h, rsi24_4h, slope)
-                        await send_telegram(session, msg)
-                        alerted[inst_id] = time.time()
-                        log.info(f"Алерт: {inst_id}")
-
-            except Exception as e:
-                log.error(f"Ошибка: {e}")
-            await asyncio.sleep(CHECK_INTERVAL)
-
-asyncio.run(run())
+asyncio.run(main())
